@@ -1,0 +1,32 @@
+<!--
+  Rede do lab (ADR 0004): ISOLADA. Sem <forward>, o libvirt não roteia nem faz NAT:
+  as VMs só falam entre si e com o host (10.66.0.1), nunca com a LAN nem com a internet.
+  O lab é vulnerável de propósito; esta é a única barreira entre ele e o resto.
+
+  Endereços (fixos no lab, DHCP só pra quem chega depois):
+    10.66.0.1         host (bridge virbr-adlab: ponto de captura, ADR 0007)
+    10.66.0.10        DC01 (lab.internal), também o DNS do lab
+    10.66.0.11-.49    membros e Linux, IP fixo
+    10.66.0.100-.199  DHCP (VM de ataque e o que for descartável)
+
+  DNS: o do libvirt fica desligado (quem responde por lab.internal é o DC). O DHCP
+  entrega o DC como DNS e lab.internal como domínio de busca. Rede isolada: o libvirt
+  já não entrega rota default.
+
+  Criar: vm/lab.sh rede
+-->
+<network xmlns:dnsmasq='http://libvirt.org/schemas/network/dnsmasq/1.0'>
+  <name>ad-lab</name>
+  <bridge name='virbr-adlab' stp='on' delay='0'/>
+  <dns enable='no'/>
+  <ip address='10.66.0.1' netmask='255.255.255.0'>
+    <dhcp>
+      <range start='10.66.0.100' end='10.66.0.199'/>
+    </dhcp>
+  </ip>
+  <dnsmasq:options>
+    <dnsmasq:option value='dhcp-option=option:dns-server,10.66.0.10'/>
+    <dnsmasq:option value='dhcp-option=option:domain-name,lab.internal'/>
+    <dnsmasq:option value='dhcp-option=option:domain-search,lab.internal'/>
+  </dnsmasq:options>
+</network>

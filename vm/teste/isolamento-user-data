@@ -1,0 +1,30 @@
+#cloud-config
+# Teste de isolamento da rede ad-lab (ADR 0004), rodado por `vm/lab.sh isolamento`.
+# A VM tenta sair por todo caminho, inclusive forçando rota default pelo host, e
+# escreve o resultado no /dev/kmsg (vai pro console serial; o tty em si é tomado pelo
+# getty no meio do boot e mata quem escreve nele).
+# Esperado: só "ping host" PASSA (ICMP é aceito no input do host). __OUVINTE__ é a
+# porta onde o host escuta em 0.0.0.0 durante o teste.
+hostname: isoltest
+runcmd:
+  - |
+    t() { d="$1"; shift; if "$@" >/dev/null 2>&1; then echo "$d: PASSA"; else echo "$d: bloqueado"; fi; }
+    tcp() { timeout 5 bash -c "</dev/tcp/$1/$2"; }
+    {
+      for i in $(seq 60); do ip -4 -br addr show scope global | grep -q . && break; sleep 2; done
+      echo "== IPv4 (esperou ${i}x2s)"; ip -4 -br addr show scope global; ip route
+      echo "== DNS do DHCP"; resolvectl dns enp1s0 2>/dev/null
+      t "LAN 192.168.0.1, sem rota"           ping -c2 -W2 192.168.0.1
+      t "internet 1.1.1.1, sem rota"          ping -c2 -W2 1.1.1.1
+      ip route add default via 10.66.0.1
+      t "LAN 192.168.0.1, rota forcada"       ping -c2 -W2 192.168.0.1
+      t "internet 1.1.1.1, rota forcada"      ping -c2 -W2 1.1.1.1
+      t "internet tcp 1.1.1.1:443, forcada"   tcp 1.1.1.1 443
+      t "LAN tcp 192.168.0.1:80, forcada"     tcp 192.168.0.1 80
+      t "servico do host 10.66.0.1"           tcp 10.66.0.1 __OUVINTE__
+      t "servico do host 192.168.122.1"       tcp 192.168.122.1 __OUVINTE__
+      t "ping host 10.66.0.1"                 ping -c2 -W2 10.66.0.1
+      echo "== FIM"
+    } > /root/r 2>&1
+    while IFS= read -r l; do echo "ISOL: $l" > /dev/kmsg; done < /root/r
+    sleep 5; poweroff

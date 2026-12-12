@@ -1,0 +1,24 @@
+# Segredos: nunca no repo (senhas do lab entram por variável/arquivo local)
+.env*
+*.key
+*.pem
+*.keytab
+secrets/
+*.vault
+
+# Imagens e discos de VM: grandes e regeneráveis
+*.qcow2
+*.img
+*.iso
+vm/cache/
+
+# Capturas: ficam fora do repo até decidir onde moram (ver README, "Em aberto")
+*.pcap
+*.pcapng
+
+# Ansible
+*.retry
+.ansible/
+
+# Inventário gerado (IPs locais)
+inventario/*.local.yml
