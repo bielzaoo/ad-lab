@@ -1,6 +1,6 @@
 # 0003 · Ansible em push do host, via WinRM
 
-- **Data:** 2026-12-12 · **Status:** aceita (transporte do WinRM a decidir na etapa 1)
+- **Data:** 2026-12-12 · **Status:** aceita (transporte: ADR 0008)
 
 **Contexto:** promover o DC, criar OUs/usuários e ligar/desligar cada falha, sempre do
 mesmo jeito e desfazível.

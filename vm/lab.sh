@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
 # lab.sh: infraestrutura do ad-lab no libvirt do sistema (sem sudo: basta estar no
-# grupo libvirt). Por enquanto, só a fundação (etapa 0); VMs entram na etapa 1.
+# grupo libvirt).
 #
 #   lab.sh rede     cria a rede isolada "ad-lab" a partir de vm/rede.xml (ADR 0004)
 #   lab.sh pool     cria o pool "ad-lab" (discos e bases do lab)
-#   lab.sh estado   mostra rede, pool e confere que a rede continua isolada
+#   lab.sh estado   mostra rede, pool, bases e confere que a rede continua isolada
 #   lab.sh isolamento
 #                   prova o isolamento: VM Debian descartável na rede tenta sair (LAN,
 #                   internet, serviço do host, até com rota forçada) e é apagada no fim.
 #                   Rodar de novo depois de mexer no firewall do host ou na rede.
+#   lab.sh base     instala o Windows Server 2022 Core sem tela (autounattend), prepara
+#                   WinRM e sela com sysprep -> win2022-core-AAAAMMDD.qcow2 no pool
+#                   (ADR 0009; ~20-40 min). A senha de provisão nasce em secrets/.
+#   lab.sh testa-base
+#                   clone fino da base mais nova: 1º boot sem tela, DHCP, agente QEMU e
+#                   WinRM respondendo na 5985. Apagado no fim.
 #
 # Ajustes por variável: DEBIAN_BASE=<qcow2 da cloud image Debian 13> (padrão: a do
-#                       pool do offsec-env)
+#                       pool do offsec-env); MANTER=1 não apaga a VM de build/teste
+#                       (pra olhar no virt-viewer); TEMPO_BASE=<s> (padrão 5400)
 set -euo pipefail
 
 RAIZ="$(cd "$(dirname "$0")/.." && pwd)"
@@ -19,7 +26,19 @@ export LIBVIRT_DEFAULT_URI=qemu:///system
 REDE=ad-lab
 POOL=ad-lab
 POOL_DIR=/var/lib/libvirt/images/ad-lab
+ISO_POOL=ISOs
+BASE_PREFIXO=win2022-core
+SEGREDO="$RAIZ/secrets/provisao.env"
 DEBIAN_BASE="${DEBIAN_BASE:-/var/lib/libvirt/images/offsec-env/debian-13-20261208-2686.qcow2}"
+# shellcheck source=imagem.env
+source "$RAIZ/vm/imagem.env"
+# UEFI sem Secure Boot (a ISO do Server 2022 não precisa e o lab não ganha nada com ele).
+# As ISOs são do usuário (pool ISOs, na home): sem relabel, o libvirt não troca o dono
+# pra libvirt-qemu (e às vezes não devolve). O QEMU lê por ACL (README, requisitos).
+SEM_RELABEL="seclabel0.model=dac,seclabel0.relabel=no"
+# Canal virtio-serial do agente QEMU (o virt-install não põe sozinho pro Windows).
+CANAL_AGENTE="--channel unix,target.type=virtio,target.name=org.qemu.guest_agent.0"
+BOOT_WIN="firmware=efi,firmware.feature0.name=secure-boot,firmware.feature0.enabled=no,firmware.feature1.name=enrolled-keys,firmware.feature1.enabled=no"
 
 erro() { echo "erro: $*" >&2; exit 1; }
 info() { echo ">> $*"; }
@@ -112,10 +131,192 @@ while True: c, a = s.accept(); print('OUVINTE: conexao de', a[0]); c.close()" > 
   info "isolada: nada sai pra LAN, internet ou serviço do host"
 }
 
+# Caminho da ISO no pool ISOs, conferida contra o SHA-256 fixado em vm/imagem.env.
+iso_conferida() {
+  local nome="$1" sha="$2" caminho
+  caminho="$(virsh vol-path --pool "$ISO_POOL" "$nome" 2>/dev/null)" \
+    || erro "ISO $nome não está no pool $ISO_POOL (~/Documents/ISOs; depois virsh pool-refresh $ISO_POOL)"
+  [[ -r "$caminho" ]] || erro "sem leitura em $caminho (dono trocado pelo libvirt?): sudo chown $USER: $caminho"
+  getfacl -cp "$caminho" 2>/dev/null | grep -q '^user:libvirt-qemu:r' \
+    || { setfacl -m u:libvirt-qemu:r "$caminho" && info "ACL de leitura pro libvirt-qemu em $nome"; }
+  info "conferindo SHA-256 de $nome"
+  sha256sum -c --quiet <<<"$sha  $caminho" || erro "SHA-256 de $nome não bate com vm/imagem.env"
+}
+
+# Senha de provisão (usuário `provisao` e Administrator da base): gerada uma vez, fica em
+# secrets/ (fora do git). Complexidade do Windows: maiúscula, minúscula e dígito.
+senha_provisao() {
+  if [[ ! -f "$SEGREDO" ]]; then
+    (umask 077; mkdir -p "$(dirname "$SEGREDO")"
+     python3 -I -c '
+import secrets, string
+a = string.ascii_letters + string.digits
+while True:
+    s = "".join(secrets.choice(a) for _ in range(24))
+    if any(c.isupper() for c in s) and any(c.islower() for c in s) and any(c.isdigit() for c in s):
+        break
+print("PROVISAO_USUARIO=provisao\nPROVISAO_SENHA=" + s)' > "$SEGREDO")
+    info "senha de provisão gerada em ${SEGREDO#"$RAIZ"/}"
+  fi
+  # shellcheck source=/dev/null
+  source "$SEGREDO"
+  [[ "${PROVISAO_SENHA:-}" =~ ^[A-Za-z0-9]{16,}$ ]] || erro "PROVISAO_SENHA inválida em $SEGREDO"
+}
+
+ultima_base() {
+  virsh vol-list --pool "$POOL" | awk '{print $1}' \
+    | { grep -E "^$BASE_PREFIXO-[0-9]{8}\.qcow2$" || true; } | sort | tail -1
+}
+
+espera_desligar() {
+  local vm="$1" limite="$2" t=0
+  while [[ "$(virsh domstate "$vm" 2>/dev/null)" != "shut off" ]]; do
+    (( t >= limite )) && return 1
+    sleep 30; t=$((t + 30))
+    if (( t % 300 == 0 )); then info "ainda instalando ($((t / 60)) min)"; fi
+  done
+  return 0  # sem isto a função herda o status da última linha do laço
+}
+
+cmd_base() {
+  confere_isolada
+  virsh pool-info "$POOL" &>/dev/null || erro "pool $POOL não existe: $0 pool"
+  iso_conferida "$WIN_ISO_NOME" "$WIN_ISO_SHA256"
+  iso_conferida "$VIRTIO_ISO_NOME" "$VIRTIO_ISO_SHA256"
+  senha_provisao
+
+  # globais (não local): o trap EXIT roda depois que a função retorna
+  base="$BASE_PREFIXO-$(date +%Y%m%d).qcow2" vm=adlab-base-build cfg=adlab-base-cfg.iso
+  tmp="" selada=""
+  virsh vol-info --pool "$POOL" "$base" &>/dev/null \
+    && erro "$base já existe (refazer: virsh vol-delete --pool $POOL $base)"
+  virsh dominfo "$vm" &>/dev/null && erro "já existe uma VM $vm (sobra de outro build?)"
+  tmp="$(mktemp -d)"
+  limpa_base() {
+    if [[ -n "${MANTER:-}" && -z "$selada" ]]; then
+      info "MANTER=1: VM $vm e CD $cfg (com a senha!) ficaram; apagar depois:"
+      info "  virsh destroy $vm; virsh undefine $vm --nvram; virsh vol-delete --pool $POOL $cfg; virsh vol-delete --pool $POOL $base"
+      rm -rf "$tmp"; return
+    fi
+    virsh destroy "$vm" &>/dev/null || true
+    virsh undefine "$vm" --nvram &>/dev/null || true
+    virsh vol-delete --pool "$POOL" "$cfg" &>/dev/null || true
+    [[ -n "$selada" ]] || virsh vol-delete --pool "$POOL" "$base" &>/dev/null || true
+    rm -rf "$tmp"
+  }
+  trap limpa_base EXIT
+
+  # CD de config: respostas com a senha, script de provisão (UTF-8 com BOM, senão o
+  # PowerShell 5.1 lê como ANSI) e SetupComplete.cmd (CRLF).
+  local w="$RAIZ/vm/windows" cd="$tmp/cd"
+  mkdir "$cd"
+  sed "s/__SENHA__/$PROVISAO_SENHA/g" "$w/autounattend.xml" > "$cd/autounattend.xml"
+  sed "s/__SENHA__/$PROVISAO_SENHA/g" "$w/sysprep-unattend.xml" > "$cd/sysprep-unattend.xml"
+  { printf '\xEF\xBB\xBF'; sed 's/\r$//; s/$/\r/' "$w/provisao.ps1"; } > "$cd/provisao.ps1"
+  sed 's/\r$//; s/$/\r/' "$w/SetupComplete.cmd" > "$cd/SetupComplete.cmd"
+  xorriso -as mkisofs -quiet -J -r -V ADLAB_CFG -o "$tmp/cfg.iso" "$cd"
+  virsh vol-create-as "$POOL" "$cfg" "$(stat -c %s "$tmp/cfg.iso")" --format raw >/dev/null
+  virsh vol-upload --pool "$POOL" "$cfg" "$tmp/cfg.iso"
+
+  info "VM de build $vm (2 vCPU, 4 GB) -> $base"
+  virsh vol-create-as "$POOL" "$base" 40G --format qcow2 >/dev/null
+  # Disco primeiro na ordem de boot: vazio, o UEFI cai no CD do Windows; depois da
+  # instalação, os reboots vão direto pro disco, sem o "Press any key".
+  virt-install --name "$vm" --osinfo win2k22 --machine q35 --boot "$BOOT_WIN" \
+    --vcpus 2 --memory 4096 \
+    --disk vol="$POOL/$base",bus=virtio,boot.order=1 \
+    --disk vol="$ISO_POOL/$WIN_ISO_NOME",device=cdrom,bus=sata,$SEM_RELABEL,boot.order=2 \
+    --disk vol="$ISO_POOL/$VIRTIO_ISO_NOME",device=cdrom,bus=sata,$SEM_RELABEL \
+    --disk vol="$POOL/$cfg",device=cdrom,bus=sata \
+    --network network="$REDE",model=virtio --graphics spice $CANAL_AGENTE \
+    --import --noautoconsole >/dev/null
+
+  # O boot do CD no UEFI pede "Press any key": aperta espaço por um tempo.
+  local i
+  for i in $(seq 40); do virsh send-key "$vm" KEY_SPACE &>/dev/null || true; sleep 1; done
+
+  info "instalando sem tela; acompanhar: virt-viewer -c qemu:///system $vm"
+  espera_desligar "$vm" "${TEMPO_BASE:-5400}" || erro \
+    "$vm não desligou em ${TEMPO_BASE:-5400}s. Refazer com MANTER=1 e ver o console (log em C:\\Windows\\Temp\\provisao.log)"
+  selada=1
+  info "base selada: $base ($(virsh vol-path --pool "$POOL" "$base"))"
+  info "próximo: $0 testa-base"
+}
+
+cmd_testa_base() {
+  confere_isolada
+  base="$(ultima_base)"
+  [[ -n "$base" ]] || erro "nenhuma base no pool $POOL: $0 base"
+  vm=adlab-testebase disco=adlab-testebase.qcow2
+  virsh dominfo "$vm" &>/dev/null && erro "já existe uma VM $vm (sobra de outro teste?)"
+  limpa_testebase() {
+    if [[ -n "${MANTER:-}" ]]; then
+      info "MANTER=1: $vm ficou. Apagar: virsh destroy $vm; virsh undefine $vm --nvram; virsh vol-delete --pool $POOL $disco"
+      return
+    fi
+    virsh destroy "$vm" &>/dev/null || true
+    virsh undefine "$vm" --nvram &>/dev/null || true
+    virsh vol-delete --pool "$POOL" "$disco" &>/dev/null || true
+  }
+  trap limpa_testebase EXIT
+
+  info "clone fino de $base"
+  virsh vol-create-as "$POOL" "$disco" 40G --format qcow2 \
+    --backing-vol "$(virsh vol-path --pool "$POOL" "$base")" --backing-vol-format qcow2 >/dev/null
+  virt-install --name "$vm" --osinfo win2k22 --machine q35 --boot "$BOOT_WIN" \
+    --vcpus 2 --memory 2048 --disk vol="$POOL/$disco",bus=virtio \
+    --network network="$REDE",model=virtio --graphics spice $CANAL_AGENTE \
+    --import --noautoconsole >/dev/null
+
+  local mac ip="" t=0
+  mac="$(virsh domiflist "$vm" | awk -v r="$REDE" '$3 == r {print $5}')"
+  info "1º boot do clone (specialize + OOBE, alguns minutos); esperando DHCP de $mac"
+  until [[ -n "$ip" ]]; do
+    (( t >= 900 )) && erro "clone sem IP em 15 min"
+    sleep 10; t=$((t + 10))
+    ip="$(virsh net-dhcp-leases "$REDE" --mac "$mac" | awk '/ipv4/ {sub(/\/.*/, "", $5); print $5}' | tail -1)"
+  done
+  info "IP $ip; esperando WinRM na 5985"
+  until timeout 2 bash -c "</dev/tcp/$ip/5985" 2>/dev/null; do
+    (( t >= 1500 )) && erro "WinRM não abriu em $ip:5985"
+    sleep 10; t=$((t + 10))
+  done
+
+  # Identify sem autenticação: prova listener e firewall. Login (NTLM) é com o Ansible,
+  # na etapa 2.
+  local resp
+  resp="$(curl -sS --max-time 10 -H 'WSMANIDENTIFY: unauthenticated' \
+    -H 'Content-Type: application/soap+xml;charset=UTF-8' --data-binary @- \
+    "http://$ip:5985/wsman" <<'XML'
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:wsmid="http://schemas.dmtf.org/wbem/wsman/identity/1/wsmanidentity.xsd"><s:Header/><s:Body><wsmid:Identify/></s:Body></s:Envelope>
+XML
+  )" || erro "WinRM não respondeu ao Identify"
+  grep -q 'ProductVendor>Microsoft' <<<"$resp" || erro "resposta inesperada do WinRM: $resp"
+  info "WinRM ok: $(grep -o 'ProductVersion>[^<]*' <<<"$resp" | head -1 | cut -d'>' -f2)"
+
+  t=0
+  until virsh qemu-agent-command "$vm" '{"execute":"guest-ping"}' &>/dev/null; do
+    (( t >= 120 )) && erro "agente QEMU não respondeu"
+    sleep 10; t=$((t + 10))
+  done
+  info "agente QEMU ok: $(virsh qemu-agent-command "$vm" '{"execute":"guest-get-host-name"}' | grep -o '"host-name":"[^"]*"')"
+  info "base $base aprovada"
+}
+
 cmd_estado() {
   virsh net-info "$REDE" 2>/dev/null || erro "rede $REDE não existe: $0 rede"
   confere_isolada
   virsh pool-info "$POOL" 2>/dev/null || info "pool $POOL não existe: $0 pool"
+  info "base mais nova: $(ultima_base || true)"
+}
+
+# base e testa-base são longos: impede que suspender (ou fechar a tampa) congele a VM no
+# meio (mesmo padrão do `selar` do offsec-env).
+inibe_suspensao() {
+  if [[ -z "${ADLAB_INIBIDO:-}" ]] && command -v systemd-inhibit >/dev/null; then
+    ADLAB_INIBIDO=1 exec systemd-inhibit --what=sleep:idle:handle-lid-switch \
+      --who=ad-lab --why="lab.sh $1" "$0" "$@"
+  fi
 }
 
 case "${1:-}" in
@@ -123,5 +324,7 @@ case "${1:-}" in
   pool)   cmd_pool ;;
   estado) cmd_estado ;;
   isolamento) cmd_isolamento ;;
-  *) sed -n '2,15p' "$0"; exit 1 ;;
+  base)   inibe_suspensao "$@"; cmd_base ;;
+  testa-base) inibe_suspensao "$@"; cmd_testa_base ;;
+  *) sed -n '2,25p' "$0"; exit 1 ;;
 esac
