@@ -22,6 +22,8 @@
   <ip address='10.66.0.1' netmask='255.255.255.0'>
     <dhcp>
       <range start='10.66.0.100' end='10.66.0.199'/>
+      <!-- reservas: o clone nasce no IP fixo e o Ansible o torna estático (ADR 0011) -->
+      <host mac='52:54:00:66:00:10' name='dc01' ip='10.66.0.10'/>
     </dhcp>
   </ip>
   <dnsmasq:options>

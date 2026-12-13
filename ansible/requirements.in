@@ -1,0 +1,4 @@
+# Dependências Python do controlador Ansible (ADR 0010). Só o topo: o lock com hashes
+# é o requirements.txt, gerado por `lab.sh deps --atualiza`.
+ansible-core==2.22.1
+pywinrm==0.5.0

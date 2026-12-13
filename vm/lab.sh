@@ -15,6 +15,12 @@
 #   lab.sh testa-base
 #                   clone fino da base mais nova: 1º boot sem tela, DHCP, agente QEMU e
 #                   WinRM respondendo na 5985. Apagado no fim.
+#   lab.sh deps     venv do Ansible: ansible-core + pywinrm do lock com hashes e coleções
+#                   fixadas (ADR 0010). `deps --atualiza` regera o lock.
+#   lab.sh dc       DC01 em lab.internal (10.66.0.10): clone fino da base, playbook
+#                   ansible/dc.yml (idempotente) e snapshot "limpo" (ADR 0011; ~20 min)
+#   lab.sh volta    DC01 de volta ao snapshot limpo (desfaz técnica) e ligado
+#   lab.sh apaga-dc apaga a VM, o disco e os snapshots do DC01
 #
 # Ajustes por variável: DEBIAN_BASE=<qcow2 da cloud image Debian 13> (padrão: a do
 #                       pool do offsec-env); MANTER=1 não apaga a VM de build/teste
@@ -173,7 +179,7 @@ espera_desligar() {
   while [[ "$(virsh domstate "$vm" 2>/dev/null)" != "shut off" ]]; do
     (( t >= limite )) && return 1
     sleep 30; t=$((t + 30))
-    if (( t % 300 == 0 )); then info "ainda instalando ($((t / 60)) min)"; fi
+    if (( t % 300 == 0 )); then info "esperando $vm desligar ($((t / 60)) min)"; fi
   done
   return 0  # sem isto a função herda o status da última linha do laço
 }
@@ -303,6 +309,125 @@ XML
   info "base $base aprovada"
 }
 
+# Ambiente do controlador Ansible (ADR 0010): venv com ansible-core e pywinrm do lock com
+# hashes, coleções fixadas em .venv/collections. Nada do pacman nem do AUR entra.
+VENV="$RAIZ/.venv"
+export ANSIBLE_CONFIG="$RAIZ/ansible/ansible.cfg"
+# Aviso do cryptography sobre DSA no agente SSH do ansible-core: nada a ver com WinRM.
+export PYTHONWARNINGS="ignore:DSA is deprecated"
+cmd_deps() {
+  local a="$RAIZ/ansible"
+  if [[ "${1:-}" == --atualiza ]]; then
+    # Regera o lock a partir do requirements.in, com um pip-tools descartável.
+    local t; t="$(mktemp -d)"
+    python3 -m venv "$t/venv" && "$t/venv/bin/pip" install -q pip-tools
+    "$t/venv/bin/pip-compile" -q --generate-hashes --allow-unsafe --strip-extras --no-header \
+      -o "$a/requirements.txt" "$a/requirements.in"
+    rm -rf "$t"
+    info "lock regerado: conferir o diff de ansible/requirements.txt antes do commit"
+  fi
+  # Venv de outra versão do Python (o Arch atualizou o python3)? Refaz do zero.
+  if [[ -x "$VENV/bin/python" ]] && \
+     [[ "$("$VENV/bin/python" -VV 2>/dev/null)" != "$(python3 -VV)" ]]; then
+    info "python3 do sistema mudou: recriando o venv"; rm -rf "$VENV"
+  fi
+  [[ -x "$VENV/bin/python" ]] || python3 -m venv "$VENV"
+  "$VENV/bin/pip" install -q --disable-pip-version-check --require-hashes --no-deps \
+    -r "$a/requirements.txt"
+  "$VENV/bin/ansible-galaxy" collection install -r "$a/requirements.yml" \
+    -p "$VENV/collections" >/dev/null
+  info "$("$VENV/bin/ansible" --version | head -1), pywinrm $("$VENV/bin/python" -c \
+    'import importlib.metadata as m; print(m.version("pywinrm"))')"
+  # Só as do venv podem aparecer (collections_path do ansible.cfg).
+  "$VENV/bin/ansible-galaxy" collection list 2>/dev/null | grep -E '^(# |[a-z]+\.[a-z])'
+}
+
+# ansible-playbook do venv, de dentro de ansible/ (pega o ansible.cfg de lá).
+playbook() {
+  [[ -x "$VENV/bin/ansible-playbook" ]] || erro "venv do Ansible ausente: $0 deps"
+  (cd "$RAIZ/ansible" && "$VENV/bin/ansible-playbook" "$@")
+}
+
+# DC01 (etapa 2): MAC fixo + reserva DHCP, então o clone já nasce no IP dele e o Ansible
+# entra direto; o playbook torna o IP estático (ADR 0011).
+DC_VM=adlab-dc01
+DC_DISCO=adlab-dc01.qcow2
+DC_MAC=52:54:00:66:00:10
+DC_IP=10.66.0.10
+
+# Reserva DHCP na rede (viva e persistente). A vm/rede.xml já traz as do lab; isto só
+# cobre a rede criada antes da reserva existir.
+garante_reserva() {
+  local mac="$1" ip="$2" nome="$3"
+  virsh net-dumpxml "$REDE" | grep -q "mac='$mac'" && return 0
+  virsh net-update "$REDE" add-last ip-dhcp-host \
+    "<host mac='$mac' name='$nome' ip='$ip'/>" --live --config >/dev/null
+  info "reserva DHCP $mac -> $ip ($nome)"
+}
+
+espera_winrm() {
+  local ip="$1" limite="$2" t=0
+  until timeout 2 bash -c "</dev/tcp/$ip/5985" 2>/dev/null; do
+    (( t >= limite )) && erro "WinRM não abriu em $ip:5985 em $((limite / 60)) min"
+    sleep 10; t=$((t + 10))
+  done
+}
+
+cmd_dc() {
+  confere_isolada
+  garante_reserva "$DC_MAC" "$DC_IP" dc01
+  if ! virsh dominfo "$DC_VM" &>/dev/null; then
+    local base
+    base="$(ultima_base)"
+    [[ -n "$base" ]] || erro "nenhuma base no pool $POOL: $0 base"
+    virsh vol-info --pool "$POOL" "$DC_DISCO" &>/dev/null \
+      && erro "disco $DC_DISCO sobrou sem VM: virsh vol-delete --pool $POOL $DC_DISCO"
+    info "$DC_VM: clone fino de $base (2 vCPU, 2 GB, $DC_MAC -> $DC_IP)"
+    virsh vol-create-as "$POOL" "$DC_DISCO" 40G --format qcow2 \
+      --backing-vol "$(virsh vol-path --pool "$POOL" "$base")" --backing-vol-format qcow2 >/dev/null
+    virt-install --name "$DC_VM" --osinfo win2k22 --machine q35 --boot "$BOOT_WIN" \
+      --vcpus 2 --memory 2048 --disk vol="$POOL/$DC_DISCO",bus=virtio \
+      --network network="$REDE",model=virtio,mac="$DC_MAC" --graphics spice $CANAL_AGENTE \
+      --import --noautoconsole >/dev/null
+    info "1º boot do clone (specialize + OOBE, alguns minutos)"
+  elif [[ "$(virsh domstate "$DC_VM")" != running ]]; then
+    virsh start "$DC_VM" >/dev/null
+  fi
+  info "esperando WinRM em $DC_IP"
+  espera_winrm "$DC_IP" 1500
+
+  playbook dc.yml
+
+  if virsh snapshot-info "$DC_VM" limpo &>/dev/null; then
+    info "snapshot limpo já existe (voltar: $0 volta)"
+    return
+  fi
+  # Snapshot interno com a VM desligada: consistente (sem memória) e funciona com UEFI.
+  info "desligando $DC_VM pro snapshot limpo"
+  virsh shutdown "$DC_VM" >/dev/null
+  espera_desligar "$DC_VM" 600 || erro "$DC_VM não desligou em 10 min"
+  virsh snapshot-create-as "$DC_VM" limpo \
+    --description "DC01 em lab.internal, limpo (etapa 2): $(date -I), base $(ultima_base)" >/dev/null
+  virsh start "$DC_VM" >/dev/null
+  info "snapshot limpo criado; $DC_VM ligado de novo"
+}
+
+# Volta o DC pro snapshot limpo (desfaz qualquer técnica, ADR 0006) e liga.
+cmd_volta() {
+  virsh snapshot-info "$DC_VM" limpo &>/dev/null || erro "$DC_VM sem snapshot limpo: $0 dc"
+  virsh snapshot-revert "$DC_VM" limpo --running --force >/dev/null
+  info "$DC_VM no snapshot limpo; esperando WinRM"
+  espera_winrm "$DC_IP" 600
+  info "pronto"
+}
+
+cmd_apaga_dc() {
+  virsh destroy "$DC_VM" &>/dev/null || true
+  virsh undefine "$DC_VM" --nvram --snapshots-metadata &>/dev/null || true
+  virsh vol-delete --pool "$POOL" "$DC_DISCO" &>/dev/null || true
+  info "$DC_VM apagado (as senhas em secrets/ ficam: o próximo dc reusa)"
+}
+
 cmd_estado() {
   virsh net-info "$REDE" 2>/dev/null || erro "rede $REDE não existe: $0 rede"
   confere_isolada
@@ -326,5 +451,9 @@ case "${1:-}" in
   isolamento) cmd_isolamento ;;
   base)   inibe_suspensao "$@"; cmd_base ;;
   testa-base) inibe_suspensao "$@"; cmd_testa_base ;;
-  *) sed -n '2,25p' "$0"; exit 1 ;;
+  deps)   cmd_deps "${2:-}" ;;
+  dc)     inibe_suspensao "$@"; cmd_dc ;;
+  volta)  cmd_volta ;;
+  apaga-dc) cmd_apaga_dc ;;
+  *) sed -n '2,32p' "$0"; exit 1 ;;
 esac

@@ -14,11 +14,12 @@ de redes Windows e ver o que passa na rede: a configuração errada → o ataque
 
 | Caminho | O que é |
 |---|---|
-| `vm/lab.sh` | Infra no libvirt: `rede`, `pool`, `estado`, `isolamento`, `base`, `testa-base` |
+| `vm/lab.sh` | Infra no libvirt: `rede`, `pool`, `estado`, `isolamento`, `base`, `testa-base`, `deps`, `dc`, `volta`, `apaga-dc` |
 | `vm/rede.xml` | Rede isolada `ad-lab` (bridge `virbr-adlab`, `10.66.0.0/24`) |
 | `vm/imagem.env` | ISOs fixadas (Windows e virtio-win: nome + SHA-256) |
 | `vm/windows/` | Base Windows: `autounattend.xml`, `provisao.ps1`, `sysprep-unattend.xml`, `SetupComplete.cmd` (ADR 0009) |
-| `secrets/` | Fora do git: `provisao.env` (senha do usuário `provisao`, gerada no 1º `base`) |
+| `ansible/` | Controlador: `requirements.{in,txt,yml}` fixados (ADR 0010), `inventario.yml`, `group_vars/`, `dc.yml` (ADR 0011) |
+| `secrets/` | Fora do git: `provisao.env` (gerada no 1º `base`), `dominio/dsrm` e `usuarios/<sam>` (gerados no 1º `dc`) |
 | `vm/teste/` | Teste de isolamento (cloud-init da VM descartável) |
 | `docs/decisoes/` | ADRs: uma decisão por arquivo |
 
@@ -45,6 +46,8 @@ de redes Windows e ver o que passa na rede: a configuração errada → o ataque
   o dono pra `libvirt-qemu` e não devolvia); o QEMU lê por ACL, que o `lab.sh` põe
   sozinho (`setfacl -m u:libvirt-qemu:r`). A pasta precisa de `x` pro `libvirt-qemu`.
 - `xorriso` (CD de config), `virt-install`, `curl`. `virt-viewer` pra olhar o console.
+- `python3` com `venv` (o Ansible e o `pywinrm` vêm do `lab.sh deps`, não do sistema;
+  ADR 0010).
 
 ## Uso
 
@@ -55,6 +58,10 @@ de redes Windows e ver o que passa na rede: a configuração errada → o ataque
 ./vm/lab.sh estado
 ./vm/lab.sh base          # base Windows selada (~20-40 min, sem tela); MANTER=1 pra depurar
 ./vm/lab.sh testa-base    # clone fino: DHCP, agente QEMU, WinRM (~5 min)
+./vm/lab.sh deps          # venv do Ansible (uma vez; de novo se o lock mudar)
+./vm/lab.sh dc            # DC01 em lab.internal + snapshot limpo (~20 min); idempotente
+./vm/lab.sh volta         # DC01 de volta ao limpo
+./vm/lab.sh apaga-dc
 ```
 
 ## Estado
@@ -64,5 +71,8 @@ de redes Windows e ver o que passa na rede: a configuração errada → o ataque
 - Etapa 1 (imagem Windows): concluída em 2026-12-13. Base `win2022-core-20261213.qcow2`
   feita só por script (~40 min) e aprovada pelo `testa-base` (DHCP, WinRM, agente QEMU).
   ADRs 0008 (WinRM HTTP/NTLM) e 0009 (base selada).
-- Próximo: etapa 2 (DC): `pywinrm` no host (AUR × venv fixado), Ansible com
-  `microsoft.ad`, promover `DC01` em `lab.internal`, snapshot `limpo`.
+- Etapa 2 (DC): concluída em 2026-12-13. `lab.sh deps` (venv fixado, ADR 0010) e
+  `lab.sh dc` (ADR 0011): `DC01` em `lab.internal` (`10.66.0.10`), DNS com zona reversa,
+  OUs/grupos/5 usuários genéricos, sem falha. Do zero ~20 min, 2ª rodada `changed=0`,
+  `lab.sh volta` em ~25 s.
+- Próximo: post 1 ("Montando o lab") e etapa 3 (captura na bridge).

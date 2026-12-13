@@ -1,0 +1,11 @@
+# Senhas do lab ficam em secrets/ (fora do git). As do domínio nascem no 1º uso pelo
+# lookup `password` (um arquivo por senha) e depois são só lidas. Apagar o arquivo = nova
+# senha no próximo lab refeito do zero (num DC que já existe, o playbook não troca nada).
+segredos: "{{ inventory_dir }}/../secrets"
+
+# 24 caracteres de letras, dígitos e `.-_`: a complexidade do Windows pede 3 das 4
+# classes; o playbook confere antes de usar.
+senha_chars: ascii_letters,digits,.-_
+dsrm_senha: >-
+  {{ lookup('ansible.builtin.password', segredos ~ '/dominio/dsrm',
+            chars=senha_chars.split(','), length=24) }}

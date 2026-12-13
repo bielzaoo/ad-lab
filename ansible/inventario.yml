@@ -1,0 +1,9 @@
+# Inventário do lab: IPs fixos da rede isolada (vm/rede.xml). Nada aqui é segredo.
+all:
+  children:
+    windows:
+      children:
+        dcs:
+          hosts:
+            dc01:
+              ansible_host: 10.66.0.10

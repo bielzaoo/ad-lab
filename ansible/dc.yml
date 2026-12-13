@@ -1,0 +1,213 @@
+# dc.yml: DC01 promovido em lab.internal, LIMPO (etapa 2). Idempotente: rodar de novo
+# num DC pronto não muda nada. Quem chama é o `lab.sh dc` (cria a VM antes).
+#
+#   1. IP fixo 10.66.0.10 (a reserva DHCP já entrega esse IP; aqui ele vira estático)
+#   2. nome DC01 (reboot)
+#   3. AD DS + floresta lab.internal / LAB, com DNS integrado (reboot)
+#   4. DNS: cliente aponta pro próprio DC, zona reversa 10.66.0.0/24
+#   5. OUs, grupos e usuários genéricos, sem privilégio nem falha (ADR 0006)
+- name: DC01 em lab.internal (limpo)
+  hosts: dcs
+  gather_facts: false
+  vars:
+    # Complexidade do Windows: 3 das 4 classes (maiúscula, minúscula, dígito, símbolo).
+    classes: >-
+      {{ (s is search('[A-Z]')) | int + (s is search('[a-z]')) | int
+         + (s is search('[0-9]')) | int + (s is search('[^A-Za-z0-9]')) | int }}
+  tasks:
+    - name: Senha do DSRM passa na complexidade
+      ansible.builtin.assert:
+        that: classes | int >= 3
+        fail_msg: "senha fraca em secrets/dominio/dsrm: apagar o arquivo e rodar de novo"
+        quiet: true
+      vars:
+        s: "{{ dsrm_senha }}"
+
+    - name: Senhas dos usuários passam na complexidade
+      ansible.builtin.assert:
+        that: classes | int >= 3
+        fail_msg: "senha fraca em secrets/usuarios/{{ item.sam }}: apagar o arquivo e rodar de novo"
+        quiet: true
+      loop: "{{ usuarios }}"
+      loop_control:
+        label: "{{ item.sam }}"
+      vars:
+        s: "{{ lookup('ansible.builtin.password', segredos ~ '/usuarios/' ~ item.sam,
+               chars=senha_chars.split(','), length=24) }}"
+
+    - name: WinRM responde (NTLM, mensagem cifrada)
+      ansible.windows.win_ping:
+
+    # --- 1. IP fixo -------------------------------------------------------------------
+    # A troca DHCP -> estático tira e põe o endereço: a conexão WinRM em curso cai e a
+    # resposta se perde (o Ansible esperava até o timeout). Por isso: lê o estado, dispara
+    # a troca em segundo plano (async, poll 0) com 3 s de folga e reconecta depois.
+    - name: Interface do {{ dc.ip }} (DHCP ou estático?)
+      ansible.windows.win_powershell:
+        parameters:
+          Ip: "{{ dc.ip }}"
+        script: |
+          param([string]$Ip)
+          $ErrorActionPreference = 'Stop'
+          $Ansible.Changed = $false
+          $end = Get-NetIPAddress -AddressFamily IPv4 -IPAddress $Ip -ErrorAction SilentlyContinue
+          if (-not $end) { throw "nenhuma interface com $Ip (a reserva DHCP falhou?)" }
+          $if = Get-NetIPInterface -InterfaceIndex $end.InterfaceIndex -AddressFamily IPv4
+          @{ alias = $end.InterfaceAlias; dhcp = ($if.Dhcp -eq 'Enabled') }
+      register: iface
+
+    - name: IP {{ dc.ip }} estático (era da reserva DHCP), em segundo plano
+      ansible.windows.win_powershell:
+        parameters:
+          Ip: "{{ dc.ip }}"
+          Alias: "{{ iface.output[0].alias }}"
+        script: |
+          param([string]$Ip, [string]$Alias)
+          Start-Sleep -Seconds 3
+          # Sem gateway: a rede é isolada (ADR 0004).
+          netsh interface ipv4 set address name="$Alias" source=static address=$Ip mask=255.255.255.0
+      async: 60
+      poll: 0
+      when: iface.output[0].dhcp
+      changed_when: true
+
+    - name: Reconecta depois da troca
+      ansible.builtin.wait_for_connection:
+        delay: 10
+        timeout: 120
+      when: iface.output[0].dhcp
+
+    - name: IP {{ dc.ip }} ficou estático
+      ansible.windows.win_powershell:
+        parameters:
+          Ip: "{{ dc.ip }}"
+        script: |
+          param([string]$Ip)
+          $ErrorActionPreference = 'Stop'
+          $Ansible.Changed = $false
+          $end = Get-NetIPAddress -AddressFamily IPv4 -IPAddress $Ip
+          $if = Get-NetIPInterface -InterfaceIndex $end.InterfaceIndex -AddressFamily IPv4
+          if ($if.Dhcp -ne 'Disabled' -or "$($end.PrefixOrigin)" -ne 'Manual') {
+            throw "$Ip ainda não é estático (Dhcp=$($if.Dhcp), origem=$($end.PrefixOrigin))"
+          }
+
+    # --- 2. Nome ----------------------------------------------------------------------
+    - name: Nome {{ dc.nome }}
+      ansible.windows.win_hostname:
+        name: "{{ dc.nome }}"
+      register: nome
+
+    - name: Reboot pelo nome novo
+      ansible.windows.win_reboot:
+      when: nome.reboot_required
+
+    # --- 3. Floresta ------------------------------------------------------------------
+    - name: Papel AD DS (com as ferramentas de administração)
+      ansible.windows.win_feature:
+        name: AD-Domain-Services
+        include_management_tools: true
+
+    - name: Floresta {{ dominio.dns }} ({{ dominio.netbios }}), com DNS integrado
+      microsoft.ad.domain:
+        dns_domain_name: "{{ dominio.dns }}"
+        domain_netbios_name: "{{ dominio.netbios }}"
+        safe_mode_password: "{{ dsrm_senha }}"
+        install_dns: true
+        reboot: true
+        reboot_timeout: 1200
+
+    # Depois do reboot o WinRM volta antes do AD Web Services, que os módulos usam.
+    - name: Domínio respondendo (AD Web Services)
+      ansible.windows.win_powershell:
+        script: |
+          $ErrorActionPreference = 'Stop'
+          $Ansible.Changed = $false
+          (Get-ADDomain).DNSRoot
+      register: ad
+      until: ad is succeeded and ad.output[0] | default('') == dominio.dns
+      retries: 30
+      delay: 10
+
+    # --- 4. DNS -----------------------------------------------------------------------
+    # O ::1 entra junto: a promoção o põe no IPv6 da placa, e só IPv4 aqui faria a tarefa
+    # mudar a cada rodada (o módulo o tira e o Windows o põe de volta).
+    - name: Cliente DNS do DC aponta pra ele mesmo
+      ansible.windows.win_dns_client:
+        adapter_names: "*"
+        dns_servers:
+          - "{{ dc.ip }}"
+          - 127.0.0.1
+          - "::1"
+
+    - name: Zona reversa 10.66.0.0/24 (PTR nas capturas)
+      ansible.windows.win_powershell:
+        script: |
+          $ErrorActionPreference = 'Stop'
+          if (Get-DnsServerZone -Name '0.66.10.in-addr.arpa' -ErrorAction SilentlyContinue) {
+            $Ansible.Changed = $false
+          } else {
+            Add-DnsServerPrimaryZone -NetworkId '10.66.0.0/24' -ReplicationScope Domain
+            Register-DnsClient
+            $Ansible.Changed = $true
+          }
+
+    # --- 5. Objetos -------------------------------------------------------------------
+    - name: OUs
+      microsoft.ad.ou:
+        name: "{{ item.name }}"
+        path: "{{ item.path }}"
+      loop: "{{ ous }}"
+      loop_control:
+        label: "OU={{ item.name }},{{ item.path }}"
+
+    - name: Grupos
+      microsoft.ad.group:
+        name: "{{ item.name }}"
+        description: "{{ item.description }}"
+        scope: global
+        category: security
+        path: "OU=Groups,{{ ou_raiz }}"
+      loop: "{{ grupos }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Usuários genéricos (senha forte, sem privilégio)
+      microsoft.ad.user:
+        name: "{{ item.first }} {{ item.last }}"
+        sam_account_name: "{{ item.sam }}"
+        upn: "{{ item.sam }}@{{ dominio.dns }}"
+        firstname: "{{ item.first }}"
+        surname: "{{ item.last }}"
+        display_name: "{{ item.first }} {{ item.last }}"
+        path: "OU=Users,{{ ou_raiz }}"
+        password: "{{ lookup('ansible.builtin.password', segredos ~ '/usuarios/' ~ item.sam,
+                      chars=senha_chars.split(','), length=24) }}"
+        update_password: on_create
+        password_never_expires: true
+        enabled: true
+        groups:
+          add: "{{ item.groups }}"
+      loop: "{{ usuarios }}"
+      loop_control:
+        label: "{{ item.sam }}"
+      no_log: true
+
+    - name: Resumo
+      ansible.windows.win_powershell:
+        script: |
+          $Ansible.Changed = $false
+          $d = Get-ADDomain
+          [pscustomobject]@{
+            dominio   = $d.DNSRoot
+            netbios   = $d.NetBIOSName
+            nivel     = "$($d.DomainMode)"
+            dc        = (Get-ADDomainController).HostName
+            ip        = (Get-ADDomainController).IPv4Address
+            usuarios  = (Get-ADUser -SearchBase 'OU=Users,{{ ou_raiz }}' -Filter *).SamAccountName -join ', '
+            zonas     = (Get-DnsServerZone | Where-Object { -not $_.IsAutoCreated }).ZoneName -join ', '
+          }
+      register: resumo
+
+    - name: Estado do domínio
+      ansible.builtin.debug:
+        var: resumo.output[0]

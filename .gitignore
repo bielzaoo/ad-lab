@@ -22,3 +22,6 @@ vm/cache/
 
 # Inventário gerado (IPs locais)
 inventario/*.local.yml
+
+# Ambiente Python do controlador (ADR 0010): recriado por `lab.sh deps`
+.venv/

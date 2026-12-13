@@ -1,0 +1,18 @@
+# Conexão: WinRM em HTTP (5985) com NTLM, a mensagem cifrada pelo próprio NTLM (ADR 0008).
+# `always` faz o pywinrm recusar se, por algum motivo, não puder cifrar.
+ansible_connection: winrm
+ansible_port: 5985
+ansible_winrm_scheme: http
+ansible_winrm_transport: ntlm
+ansible_winrm_message_encryption: always
+ansible_winrm_read_timeout_sec: 120
+ansible_winrm_operation_timeout_sec: 100
+
+# Usuário de provisão da base (ADR 0008). No DC01 ele vira conta do domínio junto com a
+# promoção, com a mesma senha (ADR 0011). Sempre QUALIFICADO como LAB\provisao: no DC
+# promovido, o nome solto é recusado pelo NTLM; num Windows ainda fora do domínio, o
+# domínio desconhecido cai no SAM local e entra do mesmo jeito (testado nos dois).
+ansible_user: '{{ dominio.netbios }}\provisao'
+ansible_password: >-
+  {{ lookup('ansible.builtin.ini', 'PROVISAO_SENHA', type='properties',
+            file=segredos ~ '/provisao.env') }}

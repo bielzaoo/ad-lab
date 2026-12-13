@@ -1,0 +1,34 @@
+# O domínio base (etapa 2): LIMPO. Nenhuma falha mora aqui; cada técnica liga a sua
+# configuração errada por conta própria e sabe desfazer (ADR 0006).
+dominio:
+  dns: lab.internal          # ADR 0005
+  netbios: LAB
+  dn: DC=lab,DC=internal
+
+dc:
+  nome: DC01
+  ip: 10.66.0.10
+  prefixo: 24
+
+# Estrutura e nomes em inglês: é o que aparece nas capturas e prints dos posts (em inglês).
+ou_raiz: OU=Corp,DC=lab,DC=internal
+ous:
+  - { name: Corp, path: "DC=lab,DC=internal" }
+  - { name: Users, path: "OU=Corp,DC=lab,DC=internal" }
+  - { name: Groups, path: "OU=Corp,DC=lab,DC=internal" }
+  - { name: Servers, path: "OU=Corp,DC=lab,DC=internal" }
+  - { name: Workstations, path: "OU=Corp,DC=lab,DC=internal" }
+  - { name: Service Accounts, path: "OU=Corp,DC=lab,DC=internal" }
+
+grupos:
+  - { name: IT, description: IT staff }
+  - { name: Finance, description: Finance staff }
+  - { name: HR, description: Human resources staff }
+
+# Usuários genéricos, sem privilégio. Senha aleatória forte em secrets/usuarios/<sam>.
+usuarios:
+  - { sam: alice.ward, first: Alice, last: Ward, groups: [IT] }
+  - { sam: bruno.costa, first: Bruno, last: Costa, groups: [Finance] }
+  - { sam: carla.mendes, first: Carla, last: Mendes, groups: [HR] }
+  - { sam: david.chen, first: David, last: Chen, groups: [IT] }
+  - { sam: emma.jones, first: Emma, last: Jones, groups: [Finance] }

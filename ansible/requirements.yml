@@ -1,0 +1,7 @@
+# Coleções Ansible, versões fixadas (ADR 0010). Instaladas por `lab.sh deps` em
+# .venv/collections (fora do git), nunca as do sistema.
+collections:
+  - name: ansible.windows
+    version: 3.9.2
+  - name: microsoft.ad
+    version: 1.12.1
