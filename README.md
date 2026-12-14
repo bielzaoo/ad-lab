@@ -1,78 +1,88 @@
 # ad-lab
 
-Um Active Directory pequeno, montado inteiro por código, pra reproduzir técnicas de AD e
-de redes Windows e ver o que passa na rede: a configuração errada → o ataque → o tráfego
-→ como o defensor vê → como corrigir.
+A small Active Directory built entirely from code: an **analysis lab** for taking AD and
+Windows-network techniques apart. Not a practice range. The domain comes up clean; each
+technique turns on exactly one misconfiguration, so you can see the misconfiguration, the
+attack, the traffic on the wire, how the defender sees it, and how to fix it.
 
-**Princípios:**
-- O domínio sobe **limpo**; cada falha entra por técnica e sabe se desfazer (ADR 0006).
-- O lab é vulnerável de propósito, então vive numa **rede isolada**: nada sai pra LAN,
-  internet ou serviço do host, e isso é testado (ADR 0004).
-- As VMs são descartáveis; a verdade está aqui. Nada se configura na mão.
+Companion to the blog series at [blog.bielzao.dev](https://blog.bielzao.dev/), starting
+with *Building an analysis lab for Active Directory techniques*.
 
-## Estrutura
+**Principles:**
+- The domain comes up **clean**. Each misconfiguration enters per technique and knows how
+  to undo itself (ADR 0006).
+- The lab is vulnerable on purpose, so it lives on an **isolated network**: nothing gets
+  out to the LAN, the internet or services on the host, and that is tested (ADR 0004).
+- VMs are disposable; the truth is in this repo. Nothing is configured by hand.
 
-| Caminho | O que é |
+> **Language:** this README is in English. The ADRs (`docs/decisoes/`), code comments
+> and command names are in Portuguese. The command list below says what each one does.
+
+## Layout
+
+| Path | What |
 |---|---|
-| `vm/lab.sh` | Infra no libvirt: `rede`, `pool`, `estado`, `isolamento`, `base`, `testa-base`, `deps`, `dc`, `volta`, `apaga-dc` |
-| `vm/rede.xml` | Rede isolada `ad-lab` (bridge `virbr-adlab`, `10.66.0.0/24`) |
-| `vm/imagem.env` | ISOs fixadas (Windows e virtio-win: nome + SHA-256) |
-| `vm/windows/` | Base Windows: `autounattend.xml`, `provisao.ps1`, `sysprep-unattend.xml`, `SetupComplete.cmd` (ADR 0009) |
-| `ansible/` | Controlador: `requirements.{in,txt,yml}` fixados (ADR 0010), `inventario.yml`, `group_vars/`, `dc.yml` (ADR 0011) |
-| `secrets/` | Fora do git: `provisao.env` (gerada no 1º `base`), `dominio/dsrm` e `usuarios/<sam>` (gerados no 1º `dc`) |
-| `vm/teste/` | Teste de isolamento (cloud-init da VM descartável) |
-| `docs/decisoes/` | ADRs: uma decisão por arquivo |
+| `vm/lab.sh` | Libvirt side: `rede`, `pool`, `estado`, `isolamento`, `base`, `testa-base`, `deps`, `dc`, `volta`, `apaga-dc` |
+| `vm/rede.xml` | Isolated network `ad-lab` (bridge `virbr-adlab`, `10.66.0.0/24`) |
+| `vm/imagem.env` | Pinned ISOs (Windows and virtio-win: name + SHA-256) |
+| `vm/windows/` | Windows base: `autounattend.xml`, `provisao.ps1`, `sysprep-unattend.xml`, `SetupComplete.cmd` (ADR 0009) |
+| `ansible/` | Controller: pinned `requirements.{in,txt,yml}` (ADR 0010), `inventario.yml`, `group_vars/`, `dc.yml` (ADR 0011) |
+| `secrets/` | Not in git: `provisao.env` (created by the first `base`), `dominio/dsrm` and `usuarios/<sam>` (created by the first `dc`) |
+| `vm/teste/` | Isolation test (cloud-init for the throwaway VM) |
+| `docs/decisoes/` | ADRs: one decision per file |
 
-## Rede
+## Network
 
-| Endereço | Quem |
+| Address | Who |
 |---|---|
-| `10.66.0.1` | host (bridge `virbr-adlab`, ponto de captura) |
-| `10.66.0.10` | `DC01`, DC e DNS de `lab.internal` (NetBIOS `LAB`) |
-| `10.66.0.11`–`.49` | membros e Linux no domínio, IP fixo |
-| `10.66.0.100`–`.199` | DHCP: VM de ataque e descartáveis |
+| `10.66.0.1` | host (bridge `virbr-adlab`, capture point) |
+| `10.66.0.10` | `DC01`, DC and DNS for `lab.internal` (NetBIOS `LAB`) |
+| `10.66.0.11`–`.49` | members and domain-joined Linux, fixed IPs |
+| `10.66.0.100`–`.199` | DHCP: attacker VM and throwaway VMs |
 
-## Requisitos do host
+## Host requirements
 
-- KVM/libvirt do sistema, usuário no grupo `libvirt` (sem sudo no dia a dia).
-- **Firewall do host:** com `policy drop` no input, a `virbr-adlab` precisa de
-  `iifname "virbr-adlab" udp dport 67 accept` (só DHCP), senão as VMs ficam sem IP.
-  Nada mais. Sem forward pra ela.
-- `lab.sh isolamento` usa a cloud image do Debian 13 (padrão: a do pool do
-  `offsec-env`; outra com `DEBIAN_BASE=`).
-- ISO de avaliação do Windows Server 2022 en-US (Evaluation Center) e ISO do virtio-win
-  0.1.302 no pool `ISOs` do libvirt (`~/Documents/ISOs`). O `lab.sh base` confere as
-  duas contra `vm/imagem.env`. As ISOs são anexadas **sem relabel** (o libvirt trocava
-  o dono pra `libvirt-qemu` e não devolvia); o QEMU lê por ACL, que o `lab.sh` põe
-  sozinho (`setfacl -m u:libvirt-qemu:r`). A pasta precisa de `x` pro `libvirt-qemu`.
-- `xorriso` (CD de config), `virt-install`, `curl`. `virt-viewer` pra olhar o console.
-- `python3` com `venv` (o Ansible e o `pywinrm` vêm do `lab.sh deps`, não do sistema;
-  ADR 0010).
+- System KVM/libvirt (`qemu:///system`), user in the `libvirt` group (no sudo day to day).
+- **Host firewall:** with a `policy drop` input chain, `virbr-adlab` needs
+  `iifname "virbr-adlab" udp dport 67 accept` (DHCP only), or the VMs get no address.
+  Nothing else, and no forward rule for it.
+- `lab.sh isolamento` needs the Debian 13 cloud image
+  ([debian-13-generic-amd64.qcow2](https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2))
+  in a libvirt pool, passed as `DEBIAN_BASE=<path>`.
+- Windows Server 2022 evaluation ISO, en-US (Microsoft Evaluation Center, requires
+  registration) and the virtio-win 0.1.302 ISO, in a libvirt pool named `ISOs`. `lab.sh
+  base` checks both against `vm/imagem.env`. The ISOs are attached **without relabeling**
+  (libvirt would change their owner to `libvirt-qemu` and not always give it back); QEMU
+  reads them through an ACL that `lab.sh` sets (`setfacl -m u:libvirt-qemu:r`). The
+  folder needs `x` for `libvirt-qemu`.
+- `xorriso` (config CD), `virt-install`, `curl`. `virt-viewer` to look at a console.
+- `python3` with `venv`. Ansible and `pywinrm` come from `lab.sh deps`, not from the
+  system (ADR 0010).
 
-## Uso
+## Usage
 
 ```bash
-./vm/lab.sh rede          # cria a rede isolada (uma vez; autostart)
-./vm/lab.sh pool          # cria o pool ad-lab (uma vez)
-./vm/lab.sh isolamento    # prova o isolamento (~1 min); repetir depois de mexer no firewall
-./vm/lab.sh estado
-./vm/lab.sh base          # base Windows selada (~20-40 min, sem tela); MANTER=1 pra depurar
-./vm/lab.sh testa-base    # clone fino: DHCP, agente QEMU, WinRM (~5 min)
-./vm/lab.sh deps          # venv do Ansible (uma vez; de novo se o lock mudar)
-./vm/lab.sh dc            # DC01 em lab.internal + snapshot limpo (~20 min); idempotente
-./vm/lab.sh volta         # DC01 de volta ao limpo
-./vm/lab.sh apaga-dc
+./vm/lab.sh rede          # create the isolated network (once; autostart)
+./vm/lab.sh pool          # create the ad-lab storage pool (once)
+./vm/lab.sh isolamento    # prove the isolation (~1 min); rerun after any firewall change
+./vm/lab.sh estado        # status of the lab
+./vm/lab.sh base          # sealed Windows base image (~20-40 min, headless); MANTER=1 to debug
+./vm/lab.sh testa-base    # thin clone check: DHCP, QEMU agent, WinRM (~5 min)
+./vm/lab.sh deps          # Ansible venv (once; again if the lock changes)
+./vm/lab.sh dc            # DC01 in lab.internal + "limpo" (clean) snapshot (~20 min); idempotent
+./vm/lab.sh volta         # revert DC01 to the clean snapshot and boot it (~25 s)
+./vm/lab.sh apaga-dc      # delete the DC01 VM, disk and snapshots
 ```
 
-## Estado
+The Ansible account is `LAB\provisao`, the lab's provisioning account. It shows up in
+enumeration and on port 5985 in captures; it is not part of any scenario.
 
-- Etapa 0 (fundação): concluída em 2026-12-12. Repo, ADRs 0001–0007, rede isolada
-  testada, pool, ISO fixada.
-- Etapa 1 (imagem Windows): concluída em 2026-12-13. Base `win2022-core-20261213.qcow2`
-  feita só por script (~40 min) e aprovada pelo `testa-base` (DHCP, WinRM, agente QEMU).
-  ADRs 0008 (WinRM HTTP/NTLM) e 0009 (base selada).
-- Etapa 2 (DC): concluída em 2026-12-13. `lab.sh deps` (venv fixado, ADR 0010) e
-  `lab.sh dc` (ADR 0011): `DC01` em `lab.internal` (`10.66.0.10`), DNS com zona reversa,
-  OUs/grupos/5 usuários genéricos, sem falha. Do zero ~20 min, 2ª rodada `changed=0`,
-  `lab.sh volta` em ~25 s.
-- Próximo: post 1 ("Montando o lab") e etapa 3 (captura na bridge).
+## Status
+
+- Stage 0 (foundation): repo, ADRs 0001–0007, isolated network tested, pool, pinned ISO.
+- Stage 1 (Windows image): sealed base built entirely by script (~40 min) and checked by
+  `testa-base`. ADRs 0008 (WinRM over HTTP/NTLM) and 0009 (sealed base).
+- Stage 2 (DC): `DC01` in `lab.internal` (`10.66.0.10`), DNS with reverse zone,
+  OUs/groups/5 generic users, no misconfiguration. From scratch ~20 min, second run
+  `changed=0`, revert in ~25 s. ADRs 0010 and 0011.
+- Next: capture on the bridge, then the first technique (AS-REP roasting).

@@ -22,8 +22,8 @@
 #   lab.sh volta    DC01 de volta ao snapshot limpo (desfaz técnica) e ligado
 #   lab.sh apaga-dc apaga a VM, o disco e os snapshots do DC01
 #
-# Ajustes por variável: DEBIAN_BASE=<qcow2 da cloud image Debian 13> (padrão: a do
-#                       pool do offsec-env); MANTER=1 não apaga a VM de build/teste
+# Ajustes por variável: DEBIAN_BASE=<qcow2 da cloud image Debian 13, num pool do
+#                       libvirt> (padrão: a da minha VM de ataque, outro repo); MANTER=1 não apaga a VM de build/teste
 #                       (pra olhar no virt-viewer); TEMPO_BASE=<s> (padrão 5400)
 set -euo pipefail
 
@@ -83,7 +83,7 @@ cmd_pool() {
 cmd_isolamento() {
   confere_isolada
   virsh vol-info "$DEBIAN_BASE" &>/dev/null \
-    || erro "imagem Debian não encontrada: $DEBIAN_BASE (DEBIAN_BASE=<caminho do qcow2>)"
+    || erro "imagem Debian não encontrada: $DEBIAN_BASE. Baixe a cloud image do Debian 13 (https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2) pra um pool do libvirt e rode com DEBIAN_BASE=<caminho do qcow2>"
   # globais (não local): o trap EXIT roda depois que a função retorna
   vm=isoltest porta=8099 tmp=""
   [[ -z "$(ss -tlnH "sport = :$porta")" ]] || erro "porta $porta ocupada no host (ouvinte do teste)"
