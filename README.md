@@ -86,3 +86,8 @@ enumeration and on port 5985 in captures; it is not part of any scenario.
   OUs/groups/5 generic users, no misconfiguration. From scratch ~20 min, second run
   `changed=0`, revert in ~25 s. ADRs 0010 and 0011.
 - Next: capture on the bridge, then the first technique (AS-REP roasting).
+
+## License
+
+MIT, see [LICENSE](LICENSE). The Windows Server evaluation ISO and the virtio-win
+drivers are not part of this repo and keep their own licenses.
